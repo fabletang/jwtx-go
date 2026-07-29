@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/golang-jwt/jwt/v5"
 )
 
 type JwtX struct {
@@ -27,7 +25,7 @@ type JwtX struct {
 	TTL    int
 	Issuer int64
 
-	keyFunc jwt.Keyfunc
+	keyFunc Keyfunc
 }
 type SubConfig struct {
 	AttendeeId int64 `json:"attendeeId,string"`
@@ -58,13 +56,36 @@ type EcdsaKey struct {
 
 func GetEcdsaKey(priStr string, pubStr string) (key *EcdsaKey, err error) {
 	key = &EcdsaKey{}
-	key.PriKey, err = jwt.ParseECPrivateKeyFromPEM([]byte(priStr))
+	block, _ := pem.Decode([]byte(priStr))
+	if block == nil {
+		return nil, errors.New("key must be PEM encoded")
+	}
+	parsedKey, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		parsedKey2, err2 := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err2 != nil {
+			return nil, err
+		}
+		var ok bool
+		key.PriKey, ok = parsedKey2.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("key is not a valid ECDSA private key")
+		}
+	} else {
+		key.PriKey = parsedKey
+	}
+	block, _ = pem.Decode([]byte(pubStr))
+	if block == nil {
+		return nil, errors.New("key must be PEM encoded")
+	}
+	parsedPub, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	key.PubKey, err = jwt.ParseECPublicKeyFromPEM([]byte(pubStr))
-	if err != nil {
-		return nil, err
+	var ok bool
+	key.PubKey, ok = parsedPub.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, errors.New("key is not a valid ECDSA public key")
 	}
 	return
 }
@@ -87,7 +108,7 @@ func GetEd25519Key(priStr string, pubStr string) (key *Ed25519Key, err error) {
 	return
 }
 
-func (m *JwtX) newToken() (*jwt.Token, error) {
+func (m *JwtX) newToken() (*Token, error) {
 	if m.PriKey == nil {
 		return nil, ErrPriKeyInavailable
 	}
@@ -112,23 +133,23 @@ func (m *JwtX) newToken() (*jwt.Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	claims := jwt.RegisteredClaims{
-		ExpiresAt: jwt.NewNumericDate(exp),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	claims := RegisteredClaims{
+		ExpiresAt: NewNumericDate(exp),
+		IssuedAt:  NewNumericDate(time.Now()),
 		Issuer:    strconv.FormatInt(m.Issuer, 10),
 		Subject:   sub,
 		ID:        jti,
 	}
-	var signAlg jwt.SigningMethod
+	var signAlg SigningMethod
 	switch m.Kid / 1000 {
 	case 1:
-		signAlg = jwt.SigningMethodEdDSA
+		signAlg = signingMethodEdDSA
 	case 2:
-		signAlg = jwt.SigningMethodES256
+		signAlg = signingMethodES256
 	default:
 		return nil, errors.New("signAlg only support EdDsa or ES256")
 	}
-	token := jwt.NewWithClaims(signAlg, claims)
+	token := NewWithClaims(signAlg, claims)
 	token.Header["kid"] = m.Kid
 	return token, nil
 }
@@ -179,10 +200,10 @@ func (m *JwtX) checkPara() error {
 	return nil
 }
 
-func (m *JwtX) getKeyFunc() jwt.Keyfunc {
+func (m *JwtX) getKeyFunc() Keyfunc {
 	if m.keyFunc == nil {
 		pub := m.PubKey
-		m.keyFunc = func(t *jwt.Token) (interface{}, error) { return pub, nil }
+		m.keyFunc = func(t *Token) (any, error) { return pub, nil }
 	}
 	return m.keyFunc
 }
@@ -196,12 +217,12 @@ func (m *JwtX) ParseJwt(jwtStr string) (result *JwtX, err error) {
 		return
 	}
 
-	var claims jwt.RegisteredClaims
-	token, err := jwt.ParseWithClaims(jwtStr, &claims, m.getKeyFunc())
+	var claims RegisteredClaims
+	token, err := ParseWithClaims(jwtStr, &claims, m.getKeyFunc())
 	if err != nil {
 		return nil, err
 	}
-	if claims, ok := token.Claims.(*jwt.RegisteredClaims); ok && token.Valid {
+	if claims, ok := token.Claims.(*RegisteredClaims); ok && token.Valid {
 		id, err := strconv.ParseInt(claims.ID, 10, 64)
 		if err != nil {
 			return nil, err
