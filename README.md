@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  <a href="https://pkg.go.dev/github.com/fabletang/jwtx-go"><img src="https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white" alt="Go Reference"></a>
+  <a href="https://pkg.go.dev/github.com/fabletang/jwtx-go/v2"><img src="https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white" alt="Go Reference"></a>
   <a href="https://github.com/fabletang/jwtx-go/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/go%20version-1.26%2B-lightblue" alt="Go Version">
   <img src="https://img.shields.io/badge/coverage-98.4%25-brightgreen" alt="Coverage">
@@ -127,10 +127,12 @@ code path (`golang.org/x/crypto` comes in transitively).
 ## Installation
 
 ```bash
-go get github.com/fabletang/jwtx-go
+go get github.com/fabletang/jwtx-go/v2
 ```
 
 Requires Go 1.26 or later.
+
+This is the v2 major version; the import path is `github.com/fabletang/jwtx-go/v2`.
 
 ## Quick Start
 
@@ -140,7 +142,7 @@ package main
 import (
     "crypto/ed25519"
     "time"
-    "github.com/fabletang/jwtx-go"
+    "github.com/fabletang/jwtx-go/v2"
 )
 
 func main() {
@@ -351,10 +353,12 @@ gmsm 是唯一的第三方运行时依赖，仅 SM2 代码路径使用（并会�
 ## 安装
 
 ```bash
-go get github.com/fabletang/jwtx-go
+go get github.com/fabletang/jwtx-go/v2
 ```
 
 需要 Go 1.26 或更高版本。
+
+当前为 v2 大版本，导入路径为 `github.com/fabletang/jwtx-go/v2`。
 
 ## 快速开始
 
@@ -364,7 +368,7 @@ package main
 import (
     "crypto/ed25519"
     "time"
-    "github.com/fabletang/jwtx-go"
+    "github.com/fabletang/jwtx-go/v2"
 )
 
 func main() {

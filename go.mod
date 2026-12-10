@@ -1,4 +1,4 @@
-module github.com/fabletang/jwtx-go
+module github.com/fabletang/jwtx-go/v2
 
 go 1.26.0
 
