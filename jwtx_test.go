@@ -9,6 +9,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,8 +145,13 @@ func TestGenJwt(t *testing.T) {
 		},
 		{
 			name:    "Kid too high",
-			jwt:     JwtX{Kid: 3000, Id: 12345, PriKey: keyEd.PriKey, Exp: time.Now().Add(5 * time.Minute)},
+			jwt:     JwtX{Kid: 4000, Id: 12345, PriKey: keyEd.PriKey, Exp: time.Now().Add(5 * time.Minute)},
 			wantErr: ErrKidIllegal,
+		},
+		{
+			name:    "Kid invalid parity",
+			jwt:     JwtX{Kid: 1100, Id: 12345, PriKey: keyEd.PriKey, Exp: time.Now().Add(5 * time.Minute)},
+			wantErr: ErrJwtInavailable,
 		},
 		{
 			name: "TTL zero defaults to 3s expiry",
@@ -214,8 +221,60 @@ func TestCheckJwtStr(t *testing.T) {
 		data, _ := json.Marshal(h)
 		b64 := base64.RawURLEncoding.EncodeToString(data)
 		h2, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
-		assert.NoError(t, err)
+		assert.ErrorIs(t, err, ErrKidIllegal)
 		assert.Equal(t, int16(999), h2.Kid)
+	})
+
+	t.Run("Kid invalid parity", func(t *testing.T) {
+		h := JwtHeader{Alg: "EdDSA", Kid: 1100, Typ: "JWT"}
+		data, _ := json.Marshal(h)
+		b64 := base64.RawURLEncoding.EncodeToString(data)
+		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		assert.ErrorIs(t, err, ErrJwtInavailable)
+	})
+
+	t.Run("alg does not match Kid", func(t *testing.T) {
+		h := JwtHeader{Alg: "SM2", Kid: 1101, Typ: "JWT"}
+		data, _ := json.Marshal(h)
+		b64 := base64.RawURLEncoding.EncodeToString(data)
+		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		assert.ErrorIs(t, err, ErrJwtAlgMismatch)
+	})
+
+	t.Run("typ missing", func(t *testing.T) {
+		h := JwtHeader{Alg: "EdDSA", Kid: 1101}
+		data, _ := json.Marshal(h)
+		b64 := base64.RawURLEncoding.EncodeToString(data)
+		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		assert.ErrorIs(t, err, ErrJwtTypMismatch)
+	})
+
+	t.Run("typ not JWT", func(t *testing.T) {
+		h := JwtHeader{Alg: "EdDSA", Kid: 1101, Typ: "at+jwt"}
+		data, _ := json.Marshal(h)
+		b64 := base64.RawURLEncoding.EncodeToString(data)
+		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		assert.ErrorIs(t, err, ErrJwtTypMismatch)
+	})
+
+	t.Run("crit unsupported", func(t *testing.T) {
+		h := JwtHeader{Alg: "EdDSA", Kid: 1101, Typ: "JWT", Crit: []string{"b64"}}
+		data, _ := json.Marshal(h)
+		b64 := base64.RawURLEncoding.EncodeToString(data)
+		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		assert.ErrorIs(t, err, ErrJwtCritUnsupported)
+	})
+
+	t.Run("header too long", func(t *testing.T) {
+		token := strings.Repeat("a", maxHeaderLength+1) + "." + strings.Repeat("b", 100) + "." + strings.Repeat("c", 80)
+		_, err := CheckJwtStr(token)
+		assert.ErrorIs(t, err, ErrJwtInavailable)
+	})
+
+	t.Run("signature too long", func(t *testing.T) {
+		token := "e30." + strings.Repeat("a", 100) + "." + strings.Repeat("b", maxSignatureLength+1)
+		_, err := CheckJwtStr(token)
+		assert.ErrorIs(t, err, ErrJwtInavailable)
 	})
 }
 
@@ -244,7 +303,7 @@ func TestParseJwt(t *testing.T) {
 
 	t.Run("ECDSA roundtrip", func(t *testing.T) {
 		j := JwtX{
-			Kid: keyEc.Kid, Id: 987654321, PriKey: keyEc.PriKey, PubKey: keyEc.PubKey,
+			Kid: 2102, Id: 987654321, PriKey: keyEc.PriKey, PubKey: keyEc.PubKey,
 			Sub: SubConfig{AttendeeId: 7, CanRefresh: false, OpenId: "ecdsa_user"},
 			Exp: time.Now().Add(10 * time.Minute), Issuer: 888,
 		}
@@ -284,6 +343,223 @@ func TestParseJwt(t *testing.T) {
 		_, err := j.ParseJwt("invalid")
 		assert.Error(t, err)
 	})
+
+	newClaims := func() *RegisteredClaims {
+		return &RegisteredClaims{
+			ID:        "1",
+			Issuer:    "1",
+			Subject:   "{}",
+			ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+			IssuedAt:  NewNumericDate(time.Now()),
+		}
+	}
+
+	t.Run("kid does not match expected Kid", func(t *testing.T) {
+		token := signToken(t, 1101, newClaims(), keyEd.PriKey)
+		m := JwtX{Kid: 2101, PubKey: keyEd.PubKey}
+		_, err := m.ParseJwt(token)
+		assert.ErrorIs(t, err, ErrKidMismatch)
+	})
+
+	t.Run("expired token", func(t *testing.T) {
+		claims := newClaims()
+		claims.ExpiresAt = NewNumericDate(time.Now().Add(-time.Minute))
+		token := signToken(t, 1101, claims, keyEd.PriKey)
+		m := JwtX{Kid: 1101, PubKey: keyEd.PubKey}
+		_, err := m.ParseJwt(token)
+		assert.ErrorIs(t, err, ErrJwtExpired)
+	})
+
+	t.Run("not yet valid token", func(t *testing.T) {
+		claims := newClaims()
+		claims.NotBefore = NewNumericDate(time.Now().Add(time.Minute))
+		token := signToken(t, 1101, claims, keyEd.PriKey)
+		m := JwtX{Kid: 1101, PubKey: keyEd.PubKey}
+		_, err := m.ParseJwt(token)
+		assert.ErrorIs(t, err, ErrJwtNotYetValid)
+	})
+
+	t.Run("missing exp", func(t *testing.T) {
+		claims := newClaims()
+		claims.ExpiresAt = nil
+		token := signToken(t, 1101, claims, keyEd.PriKey)
+		m := JwtX{Kid: 1101, PubKey: keyEd.PubKey}
+		_, err := m.ParseJwt(token)
+		assert.ErrorIs(t, err, ErrExpLost)
+	})
+
+	t.Run("missing iat", func(t *testing.T) {
+		claims := newClaims()
+		claims.IssuedAt = nil
+		token := signToken(t, 1101, claims, keyEd.PriKey)
+		m := JwtX{Kid: 1101, PubKey: keyEd.PubKey}
+		_, err := m.ParseJwt(token)
+		assert.ErrorIs(t, err, ErrIatLost)
+	})
+}
+
+func TestJwtIatAndNbfRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	iat := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	nbf := time.Now().Add(-time.Minute).Truncate(time.Second)
+	j := JwtX{
+		Kid: key.Kid, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Iat: iat, Nob: nbf, Exp: time.Now().Add(5 * time.Minute),
+	}
+
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	result, err := j.ParseJwt(token)
+	require.NoError(t, err)
+	assert.Equal(t, iat, result.Iat)
+	assert.Equal(t, nbf, result.Nob)
+}
+
+func TestParseJwtConcurrent(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: key.Kid, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Exp: time.Now().Add(5 * time.Minute),
+	}
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	const workers = 8
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := j.ParseJwt(token); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+}
+
+func TestGenJwtForcesCanRefreshWithoutMutatingCaller(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: 1101, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Sub: SubConfig{CanRefresh: false, OpenId: "open"},
+		Exp: time.Now().Add(5 * time.Minute),
+	}
+
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	result, err := j.ParseJwt(token)
+	require.NoError(t, err)
+	assert.True(t, result.Sub.CanRefresh)
+	assert.False(t, j.Sub.CanRefresh)
+}
+
+func TestJwtAudienceRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: key.Kid, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Audience: ClaimStrings{"api-a"}, Exp: time.Now().Add(5 * time.Minute),
+	}
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	result, err := j.ParseJwt(token)
+	require.NoError(t, err)
+	assert.Equal(t, ClaimStrings{"api-a"}, result.Audience)
+}
+
+func TestJwtAudienceMismatch(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: key.Kid, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Audience: ClaimStrings{"api-a"}, Exp: time.Now().Add(5 * time.Minute),
+	}
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	verifier := JwtX{
+		Kid: key.Kid, PubKey: key.PubKey,
+		Audience: ClaimStrings{"api-b"},
+	}
+	_, err = verifier.ParseJwt(token)
+	assert.ErrorIs(t, err, ErrJwtAudienceMismatch)
+
+	verifier.Audience = ClaimStrings{"api-a"}
+	_, err = verifier.ParseJwt(token)
+	require.NoError(t, err)
+}
+
+func TestClaimStringsUnmarshalJSON(t *testing.T) {
+	t.Parallel()
+
+	var c ClaimStrings
+	require.NoError(t, json.Unmarshal([]byte(`"api"`), &c))
+	assert.Equal(t, ClaimStrings{"api"}, c)
+
+	require.NoError(t, json.Unmarshal([]byte(`["a","b"]`), &c))
+	assert.Equal(t, ClaimStrings{"a", "b"}, c)
+
+	require.NoError(t, json.Unmarshal([]byte(`null`), &c))
+	assert.Nil(t, c)
+
+	assert.Error(t, json.Unmarshal([]byte(`123`), &c))
+}
+
+func TestParseJwtResultDoesNotCarryPrivateKey(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: key.Kid, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Exp: time.Now().Add(5 * time.Minute),
+	}
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	result, err := j.ParseJwt(token)
+	require.NoError(t, err)
+	assert.Nil(t, result.PriKey)
+	assert.NotNil(t, result.PubKey)
+}
+
+func TestParseJwtRejectsNonJWTType(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	claims := &RegisteredClaims{
+		ID:        "1",
+		Issuer:    "1",
+		Subject:   "{}",
+		ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+		IssuedAt:  NewNumericDate(time.Now()),
+	}
+	tok := NewWithClaims(signingMethodEdDSA, claims)
+	tok.Header["kid"] = key.Kid
+	tok.Header["typ"] = "at+jwt"
+	token, err := tok.SignedString(key.PriKey)
+	require.NoError(t, err)
+
+	m := JwtX{Kid: key.Kid, PubKey: key.PubKey}
+	_, err = m.ParseJwt(token)
+	assert.ErrorIs(t, err, ErrJwtTypMismatch)
 }
 
 func TestChangeIssuer(t *testing.T) {
@@ -485,6 +761,42 @@ func TestNewToken_SupportedKidCoverage(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "ES256", tok.Method.Alg())
 	})
+
+	t.Run("SM2 path", func(t *testing.T) {
+		keySM2, err := GenSM2Key()
+		require.NoError(t, err)
+		m := &JwtX{Kid: 3101, Id: 1, PriKey: keySM2.PriKey, Exp: time.Now().Add(time.Minute)}
+		tok, err := m.newToken()
+		require.NoError(t, err)
+		assert.Equal(t, "SM2", tok.Method.Alg())
+	})
+}
+
+func TestKidAlgHelpers(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		kid int16
+		alg string
+	}{
+		{1101, "EdDSA"},
+		{2101, "ES256"},
+		{3101, "SM2"},
+	}
+	for _, tc := range cases {
+		method, ok := signingMethodForKid(tc.kid)
+		require.True(t, ok)
+		assert.Equal(t, tc.alg, method.Alg())
+
+		alg, ok := kidExpectedAlg(tc.kid)
+		require.True(t, ok)
+		assert.Equal(t, tc.alg, alg)
+	}
+
+	_, ok := signingMethodForKid(4000)
+	assert.False(t, ok)
+	_, ok = kidExpectedAlg(4000)
+	assert.False(t, ok)
 }
 
 func signToken(t *testing.T, kid int16, claims *RegisteredClaims, key any) string {
@@ -495,6 +807,8 @@ func signToken(t *testing.T, kid int16, claims *RegisteredClaims, key any) strin
 		method = signingMethodEdDSA
 	case 2:
 		method = signingMethodES256
+	case 3:
+		method = signingMethodSM2
 	default:
 		t.Fatal("invalid kid")
 	}
@@ -512,6 +826,7 @@ func TestParseJwt_ClaimParseErrors(t *testing.T) {
 		claims := &RegisteredClaims{
 			ID:        "not-an-int",
 			ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+			IssuedAt:  NewNumericDate(time.Now()),
 		}
 		token := signToken(t, keyEd.Kid, claims, keyEd.PriKey)
 		m := JwtX{Kid: keyEd.Kid, PubKey: keyEd.PubKey}
@@ -524,6 +839,7 @@ func TestParseJwt_ClaimParseErrors(t *testing.T) {
 			ID:        "1",
 			Subject:   "not-valid-json",
 			ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+			IssuedAt:  NewNumericDate(time.Now()),
 		}
 		token := signToken(t, keyEd.Kid, claims, keyEd.PriKey)
 		m := JwtX{Kid: keyEd.Kid, PubKey: keyEd.PubKey}
@@ -537,6 +853,7 @@ func TestParseJwt_ClaimParseErrors(t *testing.T) {
 			Subject:   `{"openId":"test"}`,
 			Issuer:    "not-an-int",
 			ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+			IssuedAt:  NewNumericDate(time.Now()),
 		}
 		token := signToken(t, keyEd.Kid, claims, keyEd.PriKey)
 		m := JwtX{Kid: keyEd.Kid, PubKey: keyEd.PubKey}

@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -57,6 +58,26 @@ type Claims interface {
 
 type ClaimStrings []string
 
+// UnmarshalJSON accepts both the single-string and array forms of the JWT aud
+// claim (RFC 7519 allows either).
+func (c *ClaimStrings) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		*c = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*c = ClaimStrings{single}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return err
+	}
+	*c = ClaimStrings(many)
+	return nil
+}
+
 type RegisteredClaims struct {
 	Issuer    string       `json:"iss,omitempty"`
 	Subject   string       `json:"sub,omitempty"`
@@ -68,11 +89,11 @@ type RegisteredClaims struct {
 }
 
 func (c RegisteredClaims) GetExpirationTime() (*NumericDate, error) { return c.ExpiresAt, nil }
-func (c RegisteredClaims) GetIssuedAt() (*NumericDate, error)      { return c.IssuedAt, nil }
-func (c RegisteredClaims) GetNotBefore() (*NumericDate, error)     { return c.NotBefore, nil }
+func (c RegisteredClaims) GetIssuedAt() (*NumericDate, error)       { return c.IssuedAt, nil }
+func (c RegisteredClaims) GetNotBefore() (*NumericDate, error)      { return c.NotBefore, nil }
 func (c RegisteredClaims) GetIssuer() (string, error)               { return c.Issuer, nil }
 func (c RegisteredClaims) GetSubject() (string, error)              { return c.Subject, nil }
-func (c RegisteredClaims) GetAudience() (ClaimStrings, error)      { return c.Audience, nil }
+func (c RegisteredClaims) GetAudience() (ClaimStrings, error)       { return c.Audience, nil }
 
 type SigningMethod interface {
 	Verify(signingString string, sig []byte, key any) error
@@ -80,6 +101,11 @@ type SigningMethod interface {
 	Alg() string
 }
 
+// Keyfunc resolves the verification key for a token. The token header and
+// claims are populated from the untrusted token before the signature is
+// verified; do not make trust decisions based on them. Use the header kid to
+// look up a key in a trusted store, and validate claims only after
+// ParseWithClaims/ParseJwt succeeds.
 type Keyfunc func(*Token) (any, error)
 
 type Token struct {
@@ -175,8 +201,14 @@ func (m *SigningMethodECDSA) Alg() string { return m.Name }
 
 func (m *SigningMethodECDSA) Verify(signingString string, sig []byte, key any) error {
 	ecdsaKey, ok := key.(*ecdsa.PublicKey)
-	if !ok {
+	if !ok || ecdsaKey == nil {
 		return errors.New("ECDSA verify expects *ecdsa.PublicKey")
+	}
+	if ecdsaKey.Curve != elliptic.P256() {
+		return errors.New("ES256 verify expects a P-256 public key")
+	}
+	if ecdsaKey.X == nil || ecdsaKey.Y == nil || !ecdsaKey.Curve.IsOnCurve(ecdsaKey.X, ecdsaKey.Y) {
+		return errors.New("ES256 verify expects a valid P-256 public key")
 	}
 	if len(sig) != 2*m.KeySize {
 		return errors.New("crypto/ecdsa: verification error")
@@ -193,8 +225,9 @@ func (m *SigningMethodECDSA) Verify(signingString string, sig []byte, key any) e
 
 func (m *SigningMethodECDSA) Sign(signingString string, key any) ([]byte, error) {
 	ecdsaKey, ok := key.(*ecdsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("ECDSA sign expects *ecdsa.PrivateKey")
+	if !ok || ecdsaKey == nil || ecdsaKey.D == nil || ecdsaKey.D.Sign() <= 0 ||
+		ecdsaKey.Curve != elliptic.P256() {
+		return nil, errors.New("ES256 sign expects a P-256 private key")
 	}
 
 	hash := sha256.Sum256([]byte(signingString))
@@ -230,10 +263,45 @@ func splitToken(token string) ([]string, bool) {
 	return parts, true
 }
 
+// validateClaimsTime checks the time-based registered claims. exp and nbf are
+// validated when present; ParseJwt additionally requires both exp and iat for
+// its stricter token format.
+func validateClaimsTime(claims Claims) error {
+	if claims == nil {
+		return nil
+	}
+	now := time.Now()
+	exp, err := claims.GetExpirationTime()
+	if err != nil {
+		return err
+	}
+	if exp != nil && !now.Before(exp.Time) {
+		return ErrJwtExpired
+	}
+	nbf, err := claims.GetNotBefore()
+	if err != nil {
+		return err
+	}
+	if nbf != nil && now.Before(nbf.Time) {
+		return ErrJwtNotYetValid
+	}
+	return nil
+}
+
+// ParseWithClaims parses a token, caps its length, rejects a non-JWT typ when
+// present and a non-empty crit list, verifies the signature and validates the
+// exp/nbf claims when present. It does not bind the header Kid to an expected
+// value or validate the audience; use ParseJwt for those checks.
 func ParseWithClaims(tokenString string, claims Claims, keyFunc Keyfunc) (*Token, error) {
+	if len(tokenString) > maxJWTLength {
+		return nil, ErrJwtInavailable
+	}
 	parts, ok := splitToken(tokenString)
 	if !ok {
 		return nil, errors.New("token contains an invalid number of segments")
+	}
+	if len(parts[0]) > maxHeaderLength || len(parts[2]) > maxSignatureLength {
+		return nil, ErrJwtInavailable
 	}
 
 	token := &Token{Raw: tokenString}
@@ -245,15 +313,17 @@ func ParseWithClaims(tokenString string, claims Claims, keyFunc Keyfunc) (*Token
 	if err := json.Unmarshal(headerBytes, &token.Header); err != nil {
 		return token, fmt.Errorf("could not JSON decode header: %w", err)
 	}
-
-	token.Claims = claims
-
-	claimBytes, err := decodeSegment(parts[1])
-	if err != nil {
-		return token, fmt.Errorf("could not base64 decode claim: %w", err)
+	if typ, ok := token.Header["typ"]; ok {
+		s, ok := typ.(string)
+		if !ok || !strings.EqualFold(s, "JWT") {
+			return token, ErrJwtTypMismatch
+		}
 	}
-	if err := json.Unmarshal(claimBytes, &claims); err != nil {
-		return token, fmt.Errorf("could not JSON decode claim: %w", err)
+	if crit, ok := token.Header["crit"]; ok && crit != nil {
+		list, ok := crit.([]any)
+		if !ok || len(list) > 0 {
+			return token, ErrJwtCritUnsupported
+		}
 	}
 
 	algStr, ok := token.Header["alg"].(string)
@@ -265,13 +335,40 @@ func ParseWithClaims(tokenString string, claims Claims, keyFunc Keyfunc) (*Token
 		token.Method = signingMethodEdDSA
 	case "ES256":
 		token.Method = signingMethodES256
+	case "SM2":
+		token.Method = signingMethodSM2
 	default:
 		return token, fmt.Errorf("signing method (alg) %s is unavailable", algStr)
+	}
+
+	if kidValue, ok := token.Header["kid"]; ok {
+		f, ok := kidValue.(float64)
+		if !ok || f != math.Trunc(f) || f < 1100 || f > 3999 {
+			return token, ErrKidIllegal
+		}
+		kid := int16(f)
+		if kid%10 == 0 {
+			return token, ErrJwtInavailable
+		}
+		expectedAlg, ok := kidExpectedAlg(kid)
+		if !ok || algStr != expectedAlg {
+			return token, ErrJwtAlgMismatch
+		}
 	}
 
 	token.Signature, err = decodeSegment(parts[2])
 	if err != nil {
 		return token, fmt.Errorf("could not base64 decode signature: %w", err)
+	}
+
+	token.Claims = claims
+
+	claimBytes, err := decodeSegment(parts[1])
+	if err != nil {
+		return token, fmt.Errorf("could not base64 decode claim: %w", err)
+	}
+	if err := json.Unmarshal(claimBytes, &claims); err != nil {
+		return token, fmt.Errorf("could not JSON decode claim: %w", err)
 	}
 
 	if keyFunc == nil {
@@ -285,6 +382,9 @@ func ParseWithClaims(tokenString string, claims Claims, keyFunc Keyfunc) (*Token
 	text := parts[0] + "." + parts[1]
 	if err := token.Method.Verify(text, token.Signature, key); err != nil {
 		return token, fmt.Errorf("token signature is invalid: %w", err)
+	}
+	if err := validateClaimsTime(claims); err != nil {
+		return token, fmt.Errorf("token claims are invalid: %w", err)
 	}
 
 	token.Valid = true
