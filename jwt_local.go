@@ -347,9 +347,6 @@ func ParseWithClaims(tokenString string, claims Claims, keyFunc Keyfunc) (*Token
 			return token, ErrKidIllegal
 		}
 		kid := int16(f)
-		if kid%10 == 0 {
-			return token, ErrJwtInavailable
-		}
 		expectedAlg, ok := kidExpectedAlg(kid)
 		if !ok || algStr != expectedAlg {
 			return token, ErrJwtAlgMismatch

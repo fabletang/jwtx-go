@@ -177,13 +177,10 @@ func (m *JwtX) newToken() (*Token, error) {
 	if m.Kid < 1100 || m.Kid > 3999 {
 		return nil, ErrKidIllegal
 	}
-	if m.Kid%10 == 0 {
-		return nil, ErrJwtInavailable
-	}
 	subConfig := m.Sub
-	if m.Kid%10 == 1 {
-		subConfig.CanRefresh = true
-	}
+	// The last Kid digit is authoritative: only %10 == 1 may be used to
+	// obtain a new JWT. All other digits, including 0, force CanRefresh off.
+	subConfig.CanRefresh = m.Kid%10 == 1
 	jti := strconv.FormatInt(m.Id, 10)
 	sub, err := marshalToString(subConfig)
 	if err != nil {
@@ -246,9 +243,6 @@ func CheckJwtStr(jwtStr string) (header JwtHeader, err error) {
 	if header.Kid < 1100 || header.Kid > 3999 {
 		return header, ErrKidIllegal
 	}
-	if header.Kid%10 == 0 {
-		return header, ErrJwtInavailable
-	}
 	expectedAlg, ok := kidExpectedAlg(header.Kid)
 	if !ok || header.Alg != expectedAlg {
 		return header, ErrJwtAlgMismatch
@@ -268,9 +262,6 @@ func (m *JwtX) checkPara() error {
 	}
 	if m.Kid < 1100 || m.Kid > 3999 {
 		return ErrKidIllegal
-	}
-	if m.Kid%10 == 0 {
-		return ErrJwtInavailable
 	}
 	return nil
 }
@@ -324,6 +315,11 @@ func (m *JwtX) ParseJwt(jwtStr string) (result *JwtX, err error) {
 		err = json.Unmarshal([]byte(claims.Subject), &sub)
 		if err != nil {
 			return nil, err
+		}
+		// Only Kid%10 == 1 is allowed to obtain a new JWT. Normalize
+		// external tokens that set canRefresh for a non-1 Kid.
+		if h.Kid%10 != 1 {
+			sub.CanRefresh = false
 		}
 		result.Sub = sub
 		result.Audience = append(ClaimStrings(nil), claims.Audience...)

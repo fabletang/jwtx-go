@@ -409,9 +409,10 @@ func TestParseWithClaimsHeaderKidValidation(t *testing.T) {
 		assert.ErrorIs(t, err, ErrKidIllegal)
 	})
 
-	t.Run("kid invalid parity", func(t *testing.T) {
-		_, err := ParseWithClaims(newToken(1100), &RegisteredClaims{}, keyFunc)
-		assert.ErrorIs(t, err, ErrJwtInavailable)
+	t.Run("kid no-refresh parity allowed", func(t *testing.T) {
+		result, err := ParseWithClaims(newToken(1100), &RegisteredClaims{}, keyFunc)
+		require.NoError(t, err)
+		assert.True(t, result.Valid)
 	})
 
 	t.Run("kid does not match alg", func(t *testing.T) {

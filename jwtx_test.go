@@ -149,9 +149,8 @@ func TestGenJwt(t *testing.T) {
 			wantErr: ErrKidIllegal,
 		},
 		{
-			name:    "Kid invalid parity",
-			jwt:     JwtX{Kid: 1100, Id: 12345, PriKey: keyEd.PriKey, Exp: time.Now().Add(5 * time.Minute)},
-			wantErr: ErrJwtInavailable,
+			name: "Kid no-refresh parity",
+			jwt:  JwtX{Kid: 1100, Id: 12345, PriKey: keyEd.PriKey, Exp: time.Now().Add(5 * time.Minute)},
 		},
 		{
 			name: "TTL zero defaults to 3s expiry",
@@ -225,12 +224,13 @@ func TestCheckJwtStr(t *testing.T) {
 		assert.Equal(t, int16(999), h2.Kid)
 	})
 
-	t.Run("Kid invalid parity", func(t *testing.T) {
+	t.Run("Kid no-refresh parity", func(t *testing.T) {
 		h := JwtHeader{Alg: "EdDSA", Kid: 1100, Typ: "JWT"}
 		data, _ := json.Marshal(h)
 		b64 := base64.RawURLEncoding.EncodeToString(data)
-		_, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
-		assert.ErrorIs(t, err, ErrJwtInavailable)
+		h2, err := CheckJwtStr(b64 + ".payload.signature_with_long_payload_to_make_sure_length_is_over_100_characters_easily_by_adding_more_text")
+		require.NoError(t, err)
+		assert.Equal(t, int16(1100), h2.Kid)
 	})
 
 	t.Run("alg does not match Kid", func(t *testing.T) {
@@ -468,6 +468,74 @@ func TestGenJwtForcesCanRefreshWithoutMutatingCaller(t *testing.T) {
 	assert.False(t, j.Sub.CanRefresh)
 }
 
+func TestKidNoRefreshSemantics(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	j := JwtX{
+		Kid: 1100, Id: 1, PriKey: key.PriKey, PubKey: key.PubKey,
+		Sub: SubConfig{CanRefresh: true, OpenId: "no-refresh"},
+		Exp: time.Now().Add(5 * time.Minute),
+	}
+
+	token, err := j.GenJwt()
+	require.NoError(t, err)
+
+	header, err := CheckJwtStr(token)
+	require.NoError(t, err)
+	assert.Equal(t, int16(1100), header.Kid)
+
+	result, err := j.ParseJwt(token)
+	require.NoError(t, err)
+	assert.False(t, result.Sub.CanRefresh)
+
+	_, err = j.ChangeIssuer(2)
+	assert.ErrorIs(t, err, ErrJwtChangeIssuer)
+}
+
+func TestParseJwtNormalizesCanRefresh(t *testing.T) {
+	t.Parallel()
+
+	key := generateEd25519Key(t)
+	sign := func(kid int16, canRefresh bool) string {
+		sub, err := json.Marshal(SubConfig{CanRefresh: canRefresh, OpenId: "x"})
+		require.NoError(t, err)
+		claims := &RegisteredClaims{
+			ID:        "1",
+			Issuer:    "1",
+			Subject:   string(sub),
+			ExpiresAt: NewNumericDate(time.Now().Add(time.Minute)),
+			IssuedAt:  NewNumericDate(time.Now()),
+		}
+		tok := NewWithClaims(signingMethodEdDSA, claims)
+		tok.Header["kid"] = kid
+		token, err := tok.SignedString(key.PriKey)
+		require.NoError(t, err)
+		return token
+	}
+
+	t.Run("kid 0 forces CanRefresh false", func(t *testing.T) {
+		m := JwtX{Kid: 1100, PubKey: key.PubKey}
+		result, err := m.ParseJwt(sign(1100, true))
+		require.NoError(t, err)
+		assert.False(t, result.Sub.CanRefresh)
+	})
+
+	t.Run("kid 2 forces CanRefresh false", func(t *testing.T) {
+		m := JwtX{Kid: 1102, PubKey: key.PubKey}
+		result, err := m.ParseJwt(sign(1102, true))
+		require.NoError(t, err)
+		assert.False(t, result.Sub.CanRefresh)
+	})
+
+	t.Run("kid 1 preserves false claim", func(t *testing.T) {
+		m := JwtX{Kid: 1101, PubKey: key.PubKey}
+		result, err := m.ParseJwt(sign(1101, false))
+		require.NoError(t, err)
+		assert.False(t, result.Sub.CanRefresh)
+	})
+}
+
 func TestJwtAudienceRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -588,10 +656,10 @@ func TestChangeIssuer(t *testing.T) {
 }
 
 func TestCheckPara(t *testing.T) {
-	t.Run("Kid%10==0 returns ErrJwtInavailable", func(t *testing.T) {
+	t.Run("Kid%10==0 is allowed", func(t *testing.T) {
 		m := JwtX{Kid: 1100, PubKey: ed25519.PublicKey{}}
 		err := m.checkPara()
-		assert.ErrorIs(t, err, ErrJwtInavailable)
+		assert.NoError(t, err)
 	})
 
 	t.Run("Kid out of bounds returns ErrKidIllegal", func(t *testing.T) {

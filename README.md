@@ -54,9 +54,10 @@ Kid Range    Algorithm
 3100–3999 →  SM2
 ```
 
-- The **last digit** controls additional behavior:
-  - `Kid % 10 == 1` — allows `CanRefresh` in `SubConfig`, enables `ChangeIssuer()`
-  - `Kid % 10 == 0` — rejected as invalid
+- The **last digit** is authoritative for refresh / new-token issuance:
+  - `Kid % 10 == 1` — allows `CanRefresh` in `SubConfig` and enables `ChangeIssuer()`
+  - `Kid % 10 == 0` — a valid token, but it **cannot be used to obtain a new JWT**: `CanRefresh` is forced false and `ChangeIssuer()` is denied
+  - other digits — currently treated as non-refreshable (`CanRefresh` is forced false)
 - This built-in routing prevents algorithm mix-ups and key confusion at the application level
 
 **Custom validation** — You can implement your own Kid validation by replacing the `Kid` field before calling `GenJwt()` or `ParseJwt()`, or by extending the library to add your own range checks and business logic on top of the built-in enforcement. On parse, the header `kid` must match the configured `JwtX.Kid`, and its algorithm must match the `alg` header.
@@ -114,6 +115,7 @@ code path (`golang.org/x/crypto` comes in transitively).
 - ✅ JWT generation and parsing with EdDSA (Ed25519), ES256 (ECDSA P-256) and SM2
 - ✅ Strict validation: required `exp` / `iat`, enforced `exp` / `nbf`, Kid/alg binding, JWT `typ`, no unsupported `crit`, audience check, P-256 for ES256
 - ✅ Bounded parsing: total token ≤ 1000, header ≤ 256, signature ≤ 160; header/alg/kid validated before claims
+- ✅ Kid last digit controls refresh: only `Kid % 10 == 1` may obtain a new JWT
 - ✅ SM2 key pair generation, plus PEM (PKCS#8/PKIX) encoding and parsing
 - ✅ PEM key parsing for Ed25519, ECDSA and SM2 keys
 - ✅ Built-in Key ID (Kid) routing and validation
@@ -285,9 +287,10 @@ Kid 范围      算法
 3100–3999 →  SM2
 ```
 
-- **个位数**控制额外行为：
+- **个位数**决定是否允许换新 JWT：
   - `Kid % 10 == 1` — 允许 `SubConfig` 中的 `CanRefresh`，启用 `ChangeIssuer()`
-  - `Kid % 10 == 0` — 拒绝，视为无效
+  - `Kid % 10 == 0` — token 本身有效，但**不能用现有 JWT 获取新的 JWT**：`CanRefresh` 强制为 false，`ChangeIssuer()` 拒绝
+  - 其他个位数 — 当前按不可刷新处理（`CanRefresh` 强制为 false）
 - 内置路由避免了应用层的算法误配和密钥混淆
 
 **自定义验证** — 您可以通过在调用 `GenJwt()` 或 `ParseJwt()` 之前自行设置 `Kid` 字段来实现自定义校验逻辑，或在内置规则之上添加自己的范围检查与业务逻辑。解析时，token 头部的 `kid` 必须与配置的 `JwtX.Kid` 一致，且算法必须与 `alg` 头匹配。
@@ -340,6 +343,7 @@ gmsm 是唯一的第三方运行时依赖，仅 SM2 代码路径使用（并会�
 - ✅ JWT 签发与解析，支持 EdDSA (Ed25519)、ES256 (ECDSA P-256) 和 SM2
 - ✅ 严格校验：要求 `exp` / `iat`，强制 `exp` / `nbf`，绑定 Kid/alg，校验 JWT `typ`、拒绝未知 `crit`、校验 audience，ES256 强制 P-256
 - ✅ 有界解析：token 总长 ≤ 1000，header ≤ 256，签名 ≤ 160；header/alg/kid 先于 claims 校验
+- ✅ Kid 个位数控制刷新：仅 `Kid % 10 == 1` 允许获取新的 JWT
 - ✅ SM2 密钥对生成，以及 PEM（PKCS#8/PKIX）编解码
 - ✅ PEM 密钥解析，支持 Ed25519、ECDSA 和 SM2
 - ✅ 内置 Key ID (Kid) 路由与校验
